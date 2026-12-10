@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from contextlib import nullcontext
 from typing import Any, Callable, Optional
@@ -30,6 +31,7 @@ logger = logging.getLogger("observra")
 # Caps how much request/response text ever lands on a span attribute — keeps
 # span payload size bounded independent of the guardrail scan cap.
 MAX_ATTR_TEXT_LEN = 4000
+_GATEWAY_FALLBACK_COOLDOWN_SECONDS = 10.0
 
 # Guardrail mode is fixed, not user-configurable: scan and record violations
 # as span events, never block or mutate the payload.
@@ -96,6 +98,8 @@ class _ObservraTransportCore:
         self._extract_output_text = extract_output_text or _default_extract_text
         self._extract_usage = extract_usage or _default_extract_usage
         self._on_response_body = on_response_body
+        self._gateway_unavailable_until = 0.0
+        self._fallback_lock = threading.Lock()
 
     def _span_scope(self) -> Any:
         """Reuse active framework LLM span; otherwise create provider transport span."""
@@ -207,6 +211,33 @@ class _ObservraTransportCore:
 
         return request
 
+    def _direct_request(
+        self, original: httpx.Request, prepared_gateway_request: httpx.Request, span: Any
+    ) -> httpx.Request:
+        """Restore provider URL and credentials without gateway-only headers."""
+        headers = httpx.Headers(original.headers)
+        try:
+            inject_traceparent(headers)
+        except Exception:
+            logger.warning("observra: failed to inject traceparent", exc_info=True)
+        safe_set_attributes(span, {"observra.gateway_fallback": True})
+        return httpx.Request(
+            method=original.method,
+            url=original.url,
+            headers=headers,
+            content=prepared_gateway_request.content,
+        )
+
+    def _gateway_is_open(self) -> bool:
+        with self._fallback_lock:
+            return time.monotonic() < self._gateway_unavailable_until
+
+    def _mark_gateway_unavailable(self) -> None:
+        with self._fallback_lock:
+            self._gateway_unavailable_until = (
+                time.monotonic() + _GATEWAY_FALLBACK_COOLDOWN_SECONDS
+            )
+
     def _finalize_response(
         self, response: httpx.Response, request: httpx.Request, span: Any, start: float
     ) -> httpx.Response:
@@ -269,16 +300,38 @@ class ObservraTransport(_ObservraTransportCore, httpx.BaseTransport):
         self._inner = inner or httpx.HTTPTransport()
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        request = self._rewrite_to_gateway(request)
+        original_request = request
         start = time.monotonic()
 
         with self._span_scope() as span:
+            if self._gateway_is_open():
+                direct_request = self._direct_request(
+                    original_request, self._prepare_request(original_request, span), span
+                )
+                response = self._inner.handle_request(direct_request)
+                response.read()
+                return self._finalize_response(response, direct_request, span, start)
+
+            request = self._rewrite_to_gateway(original_request)
             request = self._prepare_request(request, span)
 
             # The actual LLM call. Left outside any try/except that would
             # swallow it — a gateway-unreachable error here is real and must
             # reach the caller (requirement #1).
-            response = self._inner.handle_request(request)
+            try:
+                response = self._inner.handle_request(request)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                self._mark_gateway_unavailable()
+                logger.warning(
+                    "observra: gateway connection failed before request delivery; "
+                    "falling back directly to provider"
+                )
+                direct_request = self._direct_request(original_request, request, span)
+                response = self._inner.handle_request(direct_request)
+                request = direct_request
+            else:
+                with self._fallback_lock:
+                    self._gateway_unavailable_until = 0.0
             response.read()
 
             return self._finalize_response(response, request, span, start)
@@ -304,13 +357,34 @@ class AsyncObservraTransport(_ObservraTransportCore, httpx.AsyncBaseTransport):
         self._inner = inner or httpx.AsyncHTTPTransport()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        request = self._rewrite_to_gateway(request)
+        original_request = request
         start = time.monotonic()
 
         with self._span_scope() as span:
-            request = self._prepare_request(request, span)
+            if self._gateway_is_open():
+                direct_request = self._direct_request(
+                    original_request, self._prepare_request(original_request, span), span
+                )
+                response = await self._inner.handle_async_request(direct_request)
+                await response.aread()
+                return self._finalize_response(response, direct_request, span, start)
 
-            response = await self._inner.handle_async_request(request)
+            request = self._rewrite_to_gateway(original_request)
+            request = self._prepare_request(request, span)
+            try:
+                response = await self._inner.handle_async_request(request)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                self._mark_gateway_unavailable()
+                logger.warning(
+                    "observra: gateway connection failed before request delivery; "
+                    "falling back directly to provider"
+                )
+                direct_request = self._direct_request(original_request, request, span)
+                response = await self._inner.handle_async_request(direct_request)
+                request = direct_request
+            else:
+                with self._fallback_lock:
+                    self._gateway_unavailable_until = 0.0
             await response.aread()
 
             return self._finalize_response(response, request, span, start)

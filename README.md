@@ -25,6 +25,12 @@ Or via environment variable (no explicit `configure()` call needed):
 export OBSERVRA_GATEWAY_KEY="obs_live_xxx"
 ```
 
+The SDK automatically falls back directly to the provider after a gateway connection
+failure that occurs before request delivery. It routes directly for 10 seconds before
+trying the gateway again. It does not replay provider or gateway HTTP errors, or
+ambiguous read/write timeouts. Direct requests bypass gateway-side telemetry, policies,
+and controls.
+
 ## Use
 
 No wrapper client — write plain provider SDK code exactly as you already would. `configure()` transparently patches the SDK (Gemini) and, for every known provider host, patches `httpx` itself (OpenAI, Anthropic — and Gemini too, for non-SDK callers), so any request to those hosts routes through the gateway and gets traced/guardrailed, no matter which library actually made the call:
