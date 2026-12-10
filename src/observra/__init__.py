@@ -25,7 +25,7 @@ from observra.gateway import gateway_headers, gateway_url
 from observra.guardrails.check import GuardrailViolation
 from observra.instrumentation.registry import instrument
 
-__version__ = "0.1.0"
+__version__ = "0.1.9"
 
 __all__ = [
     "GuardrailViolation",
