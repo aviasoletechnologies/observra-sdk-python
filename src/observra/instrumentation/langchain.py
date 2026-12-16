@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from contextvars import Token as ContextToken
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
@@ -173,6 +174,7 @@ class ObservraLangChainCallbackHandler(BaseCallbackHandler):
 
         try:
             from opentelemetry import context as otel_context
+            from opentelemetry import trace as trace_api
 
             final_attributes = dict(attributes or {})
             if state.stream_token_count:
@@ -185,8 +187,18 @@ class ObservraLangChainCallbackHandler(BaseCallbackHandler):
                 safe_set_attributes(state.span, final_attributes)
             safe_end_span(state.span, error=error)
             if state.langchain_llm_token is not None:
-                deactivate_framework_llm_span(state.langchain_llm_token)
-            otel_context.detach(state.context_token)
+                deactivate_framework_llm_span(state.langchain_llm_token, state.span)
+            try:
+                state.context_token.var.reset(state.context_token)
+            except ValueError:
+                # OpenTelemetry's detach() logs this expected copied-context
+                # mismatch. Restore the prior context locally, if this copy still
+                # carries the span being ended.
+                if trace_api.get_current_span().get_span_context() == state.span.get_span_context():
+                    previous = state.context_token.old_value
+                    if previous is ContextToken.MISSING:
+                        previous = otel_context.Context()
+                    state.context_token.var.set(previous)
         except Exception:
             logger.warning("observra: failed to end span for LangChain run", exc_info=True)
 

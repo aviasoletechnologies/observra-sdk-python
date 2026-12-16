@@ -16,7 +16,7 @@ import functools
 import json
 import logging
 import threading
-from typing import Any, Callable
+from typing import Any
 
 import httpx
 
@@ -67,32 +67,6 @@ def _check_genai_version() -> None:
             )
     except Exception:  # noqa: BLE001
         logger.warning("observra: could not parse google-genai version %r", installed_raw)
-
-
-def _extract_function_calls(body_text: str) -> list[dict[str, Any]]:
-    try:
-        data = json.loads(body_text)
-        candidates = data.get("candidates") or []
-        parts = candidates[0]["content"]["parts"]
-        return [part["functionCall"] for part in parts if "functionCall" in part]
-    except Exception:  # noqa: BLE001
-        return []
-
-
-def _make_tool_call_hook(tracer: ObservraTracer) -> Callable[[str, Any], None]:
-    def _hook(response_text: str, _parent_span: Any) -> None:
-        for call in _extract_function_calls(response_text):
-            name = call.get("name", "unknown_tool")
-            args = call.get("args", {})
-            # Parented to the still-active LLM span — this hook runs from
-            # inside ObservraTransport.handle_request, before that span
-            # closes. tool.result isn't known yet at detection time; it's
-            # recorded separately when the callable itself actually runs
-            # (see _wrap_tool_for_tracing below).
-            with tracer.start_span(f"tool.{name}", SpanKind.TOOL, {Attr.TOOL_NAME: name, Attr.TOOL_PARAMETERS: json.dumps(args)}):
-                pass
-
-    return _hook
 
 
 def _safe_json(value: Any) -> str:
@@ -160,20 +134,19 @@ def _wrap_tools_kwarg(kwargs: dict[str, Any], tracer: ObservraTracer) -> dict[st
     return kwargs
 
 
-def _transport_kwargs(tracer: ObservraTracer) -> dict[str, Any]:
+def _transport_kwargs() -> dict[str, Any]:
     return {
         **GEMINI_PROFILE.transport_kwargs(),
         "span_kind": SpanKind.LLM,
-        "on_response_body": _make_tool_call_hook(tracer),
     }
 
 
-def _build_transport(config: ObservraConfig, tracer: ObservraTracer) -> ObservraTransport:
-    return ObservraTransport(config, **_transport_kwargs(tracer))
+def _build_transport(config: ObservraConfig) -> ObservraTransport:
+    return ObservraTransport(config, **_transport_kwargs())
 
 
-def _build_async_transport(config: ObservraConfig, tracer: ObservraTracer) -> AsyncObservraTransport:
-    return AsyncObservraTransport(config, **_transport_kwargs(tracer))
+def _build_async_transport(config: ObservraConfig) -> AsyncObservraTransport:
+    return AsyncObservraTransport(config, **_transport_kwargs())
 
 
 def _http_options_field(http_options: Any, field: str) -> Any:
@@ -205,10 +178,9 @@ def _inject_gateway_http_options(genai_module: Any, kwargs: dict[str, Any]) -> d
     if _http_options_field(http_options, "httpx_client") is not None or _http_options_field(http_options, "httpx_async_client") is not None:
         return kwargs  # caller already customized the transport — respect it, don't override
 
-    tracer = get_tracer(config)
     fields = _http_options_as_dict(http_options)
-    fields["httpx_client"] = httpx.Client(transport=_build_transport(config, tracer))
-    fields["httpx_async_client"] = httpx.AsyncClient(transport=_build_async_transport(config, tracer))
+    fields["httpx_client"] = httpx.Client(transport=_build_transport(config))
+    fields["httpx_async_client"] = httpx.AsyncClient(transport=_build_async_transport(config))
 
     kwargs = dict(kwargs)
     kwargs["http_options"] = genai_module.types.HttpOptions(**fields)

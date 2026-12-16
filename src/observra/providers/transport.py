@@ -254,8 +254,18 @@ class _ObservraTransportCore:
                     Attr.LLM_TOKEN_COUNT_PROMPT: prompt_tokens,
                     Attr.LLM_TOKEN_COUNT_COMPLETION: completion_tokens,
                     Attr.LLM_LATENCY_MS: latency_ms,
+                    "http.response.status_code": response.status_code,
                 },
             )
+            if response.status_code >= 400 and span is not None:
+                from opentelemetry import trace as trace_api
+
+                span.set_status(
+                    trace_api.Status(
+                        trace_api.StatusCode.ERROR,
+                        f"HTTP {response.status_code}",
+                    )
+                )
 
             if out_text != resp_text:
                 response = httpx.Response(
@@ -276,6 +286,38 @@ class _ObservraTransportCore:
             logger.warning("observra: failed to record response attributes", exc_info=True)
 
         return response
+
+    @staticmethod
+    def _is_stream_response(request: httpx.Request, response: httpx.Response) -> bool:
+        if "text/event-stream" in response.headers.get("content-type", "").lower():
+            return True
+        try:
+            payload = json.loads(request.content or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return False
+        return isinstance(payload, dict) and payload.get("stream") is True
+
+    def _record_stream_headers(
+        self, span: Any, response: httpx.Response, start: float
+    ) -> None:
+        safe_set_attributes(
+            span,
+            {
+                "http.response.status_code": response.status_code,
+                "observra.stream": True,
+                "llm.time_to_headers_ms": (time.monotonic() - start) * 1000,
+            },
+        )
+        self._mark_http_error(span, response.status_code)
+
+    @staticmethod
+    def _mark_http_error(span: Any, status_code: int) -> None:
+        if span is not None and status_code >= 400:
+            from opentelemetry import trace as trace_api
+
+            span.set_status(
+                trace_api.Status(trace_api.StatusCode.ERROR, f"HTTP {status_code}")
+            )
 
 
 class ObservraTransport(_ObservraTransportCore, httpx.BaseTransport):
@@ -309,6 +351,9 @@ class ObservraTransport(_ObservraTransportCore, httpx.BaseTransport):
                     original_request, self._prepare_request(original_request, span), span
                 )
                 response = self._inner.handle_request(direct_request)
+                if self._is_stream_response(direct_request, response):
+                    self._record_stream_headers(span, response, start)
+                    return response
                 response.read()
                 return self._finalize_response(response, direct_request, span, start)
 
@@ -332,6 +377,9 @@ class ObservraTransport(_ObservraTransportCore, httpx.BaseTransport):
             else:
                 with self._fallback_lock:
                     self._gateway_unavailable_until = 0.0
+            if self._is_stream_response(request, response):
+                self._record_stream_headers(span, response, start)
+                return response
             response.read()
 
             return self._finalize_response(response, request, span, start)
@@ -366,6 +414,9 @@ class AsyncObservraTransport(_ObservraTransportCore, httpx.AsyncBaseTransport):
                     original_request, self._prepare_request(original_request, span), span
                 )
                 response = await self._inner.handle_async_request(direct_request)
+                if self._is_stream_response(direct_request, response):
+                    self._record_stream_headers(span, response, start)
+                    return response
                 await response.aread()
                 return self._finalize_response(response, direct_request, span, start)
 
@@ -385,6 +436,9 @@ class AsyncObservraTransport(_ObservraTransportCore, httpx.AsyncBaseTransport):
             else:
                 with self._fallback_lock:
                     self._gateway_unavailable_until = 0.0
+            if self._is_stream_response(request, response):
+                self._record_stream_headers(span, response, start)
+                return response
             await response.aread()
 
             return self._finalize_response(response, request, span, start)

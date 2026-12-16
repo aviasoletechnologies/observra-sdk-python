@@ -17,6 +17,8 @@ from __future__ import annotations
 import functools
 import logging
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import httpx
@@ -55,25 +57,48 @@ _PROVIDER_HOSTS = {
 
 _patched = False
 _patch_lock = threading.Lock()
+_mount_build_state = threading.local()
+
+
+@contextmanager
+def bypass_provider_mounts() -> Iterator[None]:
+    """Keep Observra's own exporter client out of provider interception."""
+    previous = getattr(_mount_build_state, "bypass", False)
+    _mount_build_state.bypass = True
+    try:
+        yield
+    finally:
+        _mount_build_state.bypass = previous
 
 
 def _build_mounts(*, is_async: bool) -> dict[str, Any]:
+    # Creating a transport initializes the tracer, whose exporter creates an
+    # httpx.Client. Do not recursively inject mounts into that exporter client.
+    if getattr(_mount_build_state, "active", False) or getattr(
+        _mount_build_state, "bypass", False
+    ):
+        return {}
+
     try:
         config = get_config()
     except ObservraConfigError:
         return {}  # observra.configure() not called yet — leave httpx untouched
 
     mounts: dict[str, Any] = {}
-    for mount_pattern, profile_name in _PROVIDER_HOSTS.items():
-        profile = get_trace_profile(profile_name)
-        transport_kwargs = profile.transport_kwargs()
-        transport_kwargs["span_kind"] = SpanKind.LLM
-        transport = (
-            AsyncObservraTransport(config, **transport_kwargs)
-            if is_async
-            else ObservraTransport(config, **transport_kwargs)
-        )
-        mounts[mount_pattern] = transport
+    _mount_build_state.active = True
+    try:
+        for mount_pattern, profile_name in _PROVIDER_HOSTS.items():
+            profile = get_trace_profile(profile_name)
+            transport_kwargs = profile.transport_kwargs()
+            transport_kwargs["span_kind"] = SpanKind.LLM
+            transport = (
+                AsyncObservraTransport(config, **transport_kwargs)
+                if is_async
+                else ObservraTransport(config, **transport_kwargs)
+            )
+            mounts[mount_pattern] = transport
+    finally:
+        _mount_build_state.active = False
     return mounts
 
 
@@ -89,6 +114,11 @@ def _inject_mounts(kwargs: dict[str, Any], *, is_async: bool) -> dict[str, Any]:
     the only real opt-out is the caller claiming that specific host's mount
     key themselves (handled by the merge below, caller's entry always wins).
     """
+    # An Observra provider transport already performs host routing. Mounting
+    # every provider over it is redundant and recursively creates tracers.
+    if isinstance(kwargs.get("transport"), (ObservraTransport, AsyncObservraTransport)):
+        return kwargs
+
     extra_mounts = _build_mounts(is_async=is_async)
     if not extra_mounts:
         return kwargs

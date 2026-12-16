@@ -1,16 +1,12 @@
-"""GatewayExporter — prints finished spans instead of sending them anywhere.
-
-Gateway ingest contract isn't wired up; this just surfaces what would be
-exported so it's visible during development.
-"""
+"""Export completed OpenTelemetry spans to the Observra gateway."""
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Sequence
 from typing import Any
 
+import httpx
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
@@ -18,56 +14,70 @@ logger = logging.getLogger("observra")
 
 
 def _span_to_dict(span: ReadableSpan) -> dict[str, Any]:
-    ctx = span.get_span_context()
-    trace_id = ctx.trace_id if ctx is not None else 0
-    span_id = ctx.span_id if ctx is not None else 0
+    context = span.get_span_context()
+    if context is None or not context.is_valid:
+        raise ValueError("cannot export span without a valid span context")
+    if span.start_time is None or span.end_time is None:
+        raise ValueError("cannot export span without start and end timestamps")
+
     parent = span.parent
-    attributes = dict(span.attributes or {})
-    trace = {
-        "trace_id": format(trace_id, "032x"),
-        "span_id": format(span_id, "016x"),
-        "parent_span_id": format(parent.span_id, "016x") if parent is not None else None,
+    status = span.status
+
+    return {
+        "traceId": format(context.trace_id, "032x"),
+        "spanId": format(context.span_id, "016x"),
+        "parentSpanId": (
+            format(parent.span_id, "016x")
+            if parent is not None and parent.is_valid
+            else None
+        ),
         "name": span.name,
-        "kind": (span.attributes or {}).get("observra.span_kind", span.kind.name),
-        "start_time": span.start_time,
-        "end_time": span.end_time,
-        "attributes": attributes,
-        "status": span.status.status_code.name,
-        "events": [
-            {
-                "name": event.name,
-                "timestamp": event.timestamp,
-                "attributes": dict(event.attributes or {}),
-            }
-            for event in (span.events or [])
-        ],
+        "kind": int(span.kind.value),
+        "startTime": span.start_time / 1_000_000,
+        "endTime": span.end_time / 1_000_000,
+        "attributes": dict(span.attributes or {}),
+        "status": {
+            "code": int(status.status_code.value),
+            **({"message": status.description} if status.description else {}),
+        },
     }
-    return trace
 
 
 class GatewayExporter(SpanExporter):
-    """OTel ``SpanExporter`` that prints finished spans instead of sending them anywhere.
+    """Send Observra SDK spans to the gateway's span-ingest endpoint.
 
-    Never raises out of ``export`` (requirement #1) — printing is best-effort
-    and swallowed on failure like every other telemetry-path operation.
+    Export runs on OpenTelemetry's batch processor thread. Failures are
+    reported but never escape into provider or framework calls.
     """
 
     def __init__(self, gateway_url: str, gateway_key: str) -> None:
-        self._gateway_url = gateway_url
+        self._url = f"{gateway_url.rstrip('/')}/__observability/spans"
         self._gateway_key = gateway_key
+        from observra.providers.httpx_patch import bypass_provider_mounts
+
+        with bypass_provider_mounts():
+            self._client = httpx.Client(timeout=10.0)
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        if not spans:
+            return SpanExportResult.SUCCESS
+
         try:
-            for span in spans:
-                print(json.dumps(_span_to_dict(span), indent=2, default=str))
+            response = self._client.post(
+                self._url,
+                json=[_span_to_dict(span) for span in spans],
+                headers={"X-Gateway-Key": self._gateway_key},
+            )
+            response.raise_for_status()
+            result = response.json()
+            rejected = result.get("rejected", 0) if isinstance(result, dict) else 0
+            if rejected:
+                logger.warning("observra: gateway rejected %d span(s)", rejected)
+                return SpanExportResult.FAILURE
+            return SpanExportResult.SUCCESS
         except Exception:
-            logger.warning("observra: failed to print spans", exc_info=True)
+            logger.warning("observra: failed to export spans to gateway", exc_info=True)
             return SpanExportResult.FAILURE
 
-        return SpanExportResult.SUCCESS
-
     def shutdown(self) -> None:
-        pass
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        return True
+        self._client.close()

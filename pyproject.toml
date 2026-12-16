@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "observra-sdk-python"
-version = "0.1.9"
+version = "0.2.0"
 description = "Observra Python SDK - drop-in traced, guardrailed LLM clients routed through the Observra gateway"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -32,8 +32,8 @@ openai = ["openai==1.109.1"]
 anthropic = ["anthropic==0.120.2"]
 cerebras = ["cerebras-cloud-sdk==1.91.0"]
 examples = ["python-dotenv==1.2.2"]
-langchain = ["langchain>=0.2,<2.0", "langchain-core>=0.2,<2.0"]
-langgraph = ["langgraph>=1.2.10,<2.0"]
+langchain = ["langchain>=0.2,<2.0", "langchain-core>=0.2,<2.0", "langchain-mcp-adapters"]
+langgraph = ["langgraph>=1.2.10,<2.0", "langchain-mcp-adapters"]
 semantic-kernel = ["semantic-kernel==1.38.0", "google-generativeai==0.8.6"]
 dev = [
     "ruff",
@@ -44,6 +44,7 @@ dev = [
     "respx",
     "langchain>=0.2,<2.0",
     "langchain-core>=0.2,<2.0",
+    "langchain-mcp-adapters",
     "langchain-google-genai",
     "openai",
     "anthropic",
