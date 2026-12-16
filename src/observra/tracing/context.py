@@ -27,9 +27,16 @@ def activate_framework_llm_span(span: Any) -> Token[Any]:
     return _framework_llm_span.set(span)
 
 
-def deactivate_framework_llm_span(token: Token[Any]) -> None:
+def deactivate_framework_llm_span(token: Token[Any], expected_span: Any | None = None) -> None:
     """Restore the prior framework LLM marker after its callback run ends."""
-    _framework_llm_span.reset(token)
+    try:
+        _framework_llm_span.reset(token)
+    except ValueError:
+        # Callback frameworks can finish in a copied Context. Restore only if
+        # that context still carries this run's marker; never clobber another run.
+        if expected_span is not None and _framework_llm_span.get() is expected_span:
+            previous = None if token.old_value is Token.MISSING else token.old_value
+            _framework_llm_span.set(previous)
 
 
 def active_framework_llm_span() -> Any | None:

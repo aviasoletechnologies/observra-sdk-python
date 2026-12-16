@@ -115,6 +115,7 @@ def configure(
         _singleton = resolved
 
     _auto_patch_installed_providers()
+    _auto_patch_mcp_client()
 
     return resolved
 
@@ -132,6 +133,16 @@ def _auto_patch_installed_providers() -> None:
         auto_patch_providers()
     except Exception:
         logger.warning("observra: provider auto-patch failed", exc_info=True)
+
+
+def _auto_patch_mcp_client() -> None:
+    """Patch direct MCP client calls when the optional Python MCP SDK is installed."""
+    try:
+        from observra.instrumentation.mcp import patch
+
+        patch()
+    except Exception:
+        logger.warning("observra: MCP auto-patch failed", exc_info=True)
 
 
 def get_config() -> ObservraConfig:

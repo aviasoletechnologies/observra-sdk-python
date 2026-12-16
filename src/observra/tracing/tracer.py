@@ -164,16 +164,15 @@ def safe_end_span(span: trace_api.Span | None, error: BaseException | None = Non
         logger.warning("observra: failed to end span", exc_info=True)
 
 
-_tracers_by_config_id: dict[int, ObservraTracer] = {}
+_tracers_by_config: dict[ObservraConfig, ObservraTracer] = {}
 _registry_lock = threading.Lock()
 
 
 def get_tracer(config: ObservraConfig) -> ObservraTracer:
     """Return (creating + caching if needed) the tracer for a given config instance."""
-    key = id(config)
     with _registry_lock:
-        tracer = _tracers_by_config_id.get(key)
+        tracer = _tracers_by_config.get(config)
         if tracer is None:
             tracer = ObservraTracer(config)
-            _tracers_by_config_id[key] = tracer
+            _tracers_by_config[config] = tracer
         return tracer

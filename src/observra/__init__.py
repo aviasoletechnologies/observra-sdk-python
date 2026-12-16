@@ -15,6 +15,10 @@ framework's own integration (e.g. LangChain's ``ChatGoogleGenerativeAI``),
 or raw hand-built HTTP calls. All of it routes through the gateway and gets
 traced/guardrailed with zero further changes.
 
+When the optional Python ``mcp`` package is installed, ``configure()`` also
+records direct ``ClientSession.call_tool()`` duration and outcome. MCP requests
+still go to their MCP server; only telemetry goes to the Observra gateway.
+
 Everything else — ``observra.tracing.*``, ``observra.guardrails.*``,
 ``observra.providers.*`` internals — is private and may change between
 minor versions.
@@ -25,7 +29,7 @@ from observra.gateway import gateway_headers, gateway_url
 from observra.guardrails.check import GuardrailViolation
 from observra.instrumentation.registry import instrument
 
-__version__ = "0.1.9"
+__version__ = "0.2.0"
 
 __all__ = [
     "GuardrailViolation",

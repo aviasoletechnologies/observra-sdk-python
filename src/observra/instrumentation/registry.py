@@ -43,6 +43,13 @@ def instrument() -> None:
     except Exception:
         logger.warning("observra: failed to instrument provider SDKs and httpx", exc_info=True)
 
+    try:
+        from observra.instrumentation.mcp import patch
+
+        patch()
+    except Exception:
+        logger.warning("observra: failed to instrument MCP client", exc_info=True)
+
     for framework_module, instrumentation_module in _SUPPORTED_FRAMEWORKS.items():
         _maybe_instrument(framework_module, instrumentation_module)
 
